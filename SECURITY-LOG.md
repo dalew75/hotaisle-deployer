@@ -3,6 +3,16 @@
 Newest first. Every security change or check: date, issue, before → after, what was done, how it was
 verified, what's still pending.
 
+## 2026-12-01 — Gateway can create and delete VMs through gpu.sh
+
+- **Change:** `gpu.sh` (`up` / `status` / `down` / `record`) lets `ai-gateway`'s gpu-meter create and delete HotAisle
+  VMs. The owner confirms each start in the portal; the API stays tailnet-only (tailnet key required, `up`
+  stops with exit 3 before anything is created if it is missing). `down` only deletes VMs that have a record.
+  The HotAisle token stays in `~/.config/hotaisle/secrets.sh`; it is never put on a command line or in the repo.
+- **Verified:** `tests/gpu_sh_test.sh` against a fake API (no real VM or API touched); `shellcheck` clean;
+  real `./gpu.sh status` (read-only GET).
+- **Pending:** a real `up` / `down` through the gateway (needs the owner's go-ahead).
+
 ## 2026-11-25 — Idle auto-stop (cost control) and API key scope findings
 
 - **Finding:** HotAisle API keys are scoped per team role (owner / purchaser / operator / user), not per VM

@@ -15,6 +15,7 @@ attributes: local, private, cost, capabilities). It works fine on its own too.
 |---|---|---|
 | `deploy_and_run.sh` | your machine | Provisions a VM (unless you pass an IP), uploads the scripts below, runs them, prints the endpoint and timings |
 | `destroy_vm.sh` | your machine | Deletes a VM by name (default: the last one, from `~/.hotaisle_last_vm`) |
+| `gpu.sh` | your machine | Lifecycle contract for `ai-gateway`'s gpu-meter: `up` / `status` / `down` / `record` (see below) |
 | `idle_stop.sh` | your machine (cron) | Deletes VMs that are idle, never came up, or hit the hour cap |
 | `secure-net.sh` | the VM | Joins the VM to your tailnet and turns on ufw (skipped with `--public`) |
 | `startup-ollama.sh` | the VM | Docker + `ollama/ollama:rocm`, pulls the model(s), one port |
@@ -110,14 +111,42 @@ Log: `~/.local/state/hotaisle-deployer/idle-stop.log`. Records: `~/.local/state/
 | `--vllm-image ref` | Docker image (default `vllm/vllm-openai-rocm:latest`, pulled every deploy) |
 | `--vllm-extra-args "…"` | Passed through last |
 | `--vllm-tp N` | GPUs per model (`--tensor-parallel-size`, default 1; 2 on a 2× MI300X VM) |
+| `--gpus 1\|2\|4\|8` | GPUs on the VM to create (default 1). The create spec comes from the `virtual_machines/available/` entry with that GPU count; none free: exit 4, nothing created |
 | `--adopt <vm-name>` | With an IP: a VM rented elsewhere (e.g. the HotAisle admin) gets an idle-stop record and becomes `destroy_vm.sh`'s default. Its idle clock and hour cap start now |
 
 Environment: `HOTAISLE_TEAM_NAME`, `HOTAISLE_TOKEN` (provisioning), `TS_AUTHKEY`, `TS_HOSTNAME`,
-`REMOTE_USER` (default `hotaisle`), `HOTAISLE_USER_DATA_URL` (cloud-init).
+`REMOTE_USER` (default `hotaisle`), `HOTAISLE_USER_DATA_URL` (cloud-init), `NO_LOG_TERMINAL=1` (never open
+a log window; also skipped without a TTY), `HOTAISLE_API` (default `https://admin.hotaisle.app/api`, for tests).
+The hourly price recorded for a new VM comes from the `available/` entry if it has one, else `prices.json`
+(`mi300x_per_gpu_hour` times the GPU count).
+
+## Lifecycle contract (gpu.sh)
+
+The same four commands, output shape and exit codes as `../digitalocean/gpu.sh`; `ai-gateway`'s gpu-meter calls it.
+Credentials come from the environment or `~/.config/hotaisle/secrets.sh`.
+
+```bash
+./gpu.sh status                         # JSON array, one entry per recorded VM
+./gpu.sh up mi300x-2x hotaisle Qwen/Qwen3.5-122B-A10B-FP8 -- --max-model-len 32768
+./gpu.sh down <vm>                      # DELETE, waits until HotAisle no longer lists it, drops the record
+./gpu.sh record <vm> [endpoint] [model] # refresh a record's endpoint / model
+```
+
+- `status` fields: `id` (VM name), `label` ("2× MI300X"), `size` (`mi300x-<n>x`), `region` (`hotaisle`),
+  `priceHourly` (number or null), `createdAt` (ISO 8601), `endpoint` (`http://<tailnet name>:<port>/v1` or null),
+  `model`, `status` (HotAisle's state, `gone` if the list succeeded without it, `unknown` on an API error).
+  Old records without `size`/`model`/`price_hourly` get size from the API's GPU count, the rest null.
+- `up <size> <region> <hf-model> [-- vllm args]`: size must be `mi300x-1x|2x|4x|8x` (region is ignored). Runs
+  `deploy_and_run.sh --backend vllm --gpus N --vllm-tp N` unattended (`TS_HOSTNAME=gpu-hotaisle`, no log window,
+  no prompt). Bills from the moment the VM exists: the caller asks the owner first.
+- `down <vm>` only deletes VMs that have a record.
+- Exit codes: 0 ok, 1 API/other error, 2 bad arguments or no record, 3 no `TS_AUTHKEY` (nothing created),
+  4 that size isn't free (nothing created).
+- Tests: `tests/gpu_sh_test.sh` runs against a fake API (`tests/fake_api.py`); nothing real is touched.
 
 ## VM spec requested
 
-1× AMD MI300X (192 GB HBM3), 13 Xeon Platinum 8470 cores, 240 GB RAM, 12 TB disk (`deploy_and_run.sh`).
+The spec of the `virtual_machines/available/` entry with `--gpus` GPUs (default 1; before 2026-12-01 a fixed 1× MI300X, 13 Xeon Platinum 8470 cores, 240 GB RAM, 12 TB disk).
 
 ## Notes
 
