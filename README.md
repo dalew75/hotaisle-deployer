@@ -37,6 +37,10 @@ export TS_AUTHKEY="tskey-auth-..."   # ephemeral, pre-authorized Tailscale key (
 # Deploy to a VM you already have
 ./deploy_and_run.sh --backend ollama --model llama3.2:3b <GPU_IP>
 
+# A 2x MI300X VM rented in the HotAisle admin: both GPUs, and idle auto-stop covers it
+TS_HOSTNAME=gpu-hotaisle ./deploy_and_run.sh --backend vllm --model Qwen/Qwen3.5-122B-A10B-FP8 \
+  --vllm-tp 2 --vllm-extra-args '--mm-encoder-tp-mode data' --adopt <vm-name> <GPU_IP>
+
 # Done: delete the VM (stops billing)
 ./destroy_vm.sh
 ```
@@ -105,6 +109,8 @@ Log: `~/.local/state/hotaisle-deployer/idle-stop.log`. Records: `~/.local/state/
 | `--vllm-disable-reasoning` | `enable_thinking: false` in the chat template |
 | `--vllm-image ref` | Docker image (default `vllm/vllm-openai-rocm:latest`, pulled every deploy) |
 | `--vllm-extra-args "…"` | Passed through last |
+| `--vllm-tp N` | GPUs per model (`--tensor-parallel-size`, default 1; 2 on a 2× MI300X VM) |
+| `--adopt <vm-name>` | With an IP: a VM rented elsewhere (e.g. the HotAisle admin) gets an idle-stop record and becomes `destroy_vm.sh`'s default. Its idle clock and hour cap start now |
 
 Environment: `HOTAISLE_TEAM_NAME`, `HOTAISLE_TOKEN` (provisioning), `TS_AUTHKEY`, `TS_HOSTNAME`,
 `REMOTE_USER` (default `hotaisle`), `HOTAISLE_USER_DATA_URL` (cloud-init).

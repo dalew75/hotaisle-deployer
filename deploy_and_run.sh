@@ -78,6 +78,8 @@ VLLM_TRUST_CLI="" # empty = server defaults; 0/1 = explicit
 VLLM_NO_QWEN=false
 VLLM_DISABLE_REASONING_FLAG=false
 VLLM_IMAGE_ARG=""
+VLLM_TP_ARG=""
+ADOPT_VM=""
 PUBLIC=false
 while [[ $# -gt 0 ]] && [[ "$1" == -* ]]; do
   case "$1" in
@@ -125,6 +127,14 @@ while [[ $# -gt 0 ]] && [[ "$1" == -* ]]; do
       VLLM_IMAGE_ARG="$2"
       shift 2
       ;;
+    --vllm-tp)
+      VLLM_TP_ARG="$2"
+      shift 2
+      ;;
+    --adopt)
+      ADOPT_VM="$2"
+      shift 2
+      ;;
     --public)
       PUBLIC=true
       shift
@@ -163,6 +173,22 @@ fi
 if [[ -n "$VLLM_MAX_LEN_CLI" ]]; then
   if [[ ! "$VLLM_MAX_LEN_CLI" =~ ^[0-9]+$ ]] || [[ "$VLLM_MAX_LEN_CLI" -lt 1 ]]; then
     echo "[!] ERROR: --vllm-max-model-len must be a positive integer."
+    exit 1
+  fi
+fi
+
+# Validate --vllm-tp (GPUs per model) and --adopt (needs the IP of a VM rented elsewhere)
+if [[ -n "$VLLM_TP_ARG" && ! "$VLLM_TP_ARG" =~ ^[1-8]$ ]]; then
+  echo "[!] ERROR: --vllm-tp must be 1-8 (the VM's GPU count)."
+  exit 1
+fi
+if [[ -n "$ADOPT_VM" ]]; then
+  if [[ -z "$GPU_IP" ]]; then
+    echo "[!] ERROR: --adopt <vm-name> needs the VM's IP as the last argument."
+    exit 1
+  fi
+  if [[ ! "$ADOPT_VM" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "[!] ERROR: --adopt: not a VM name: $ADOPT_VM"
     exit 1
   fi
 fi
@@ -369,6 +395,25 @@ JSON
   echo "[+] Provisioned GPU VM IP: $GPU_IP (provision step: ${provision_secs}s)"
 else
   echo "[*] Using provided GPU IP (skipping provisioning): $GPU_IP"
+  if [[ -n "$ADOPT_VM" ]]; then
+    # A VM rented elsewhere (e.g. the HotAisle admin): record it so idle_stop.sh and destroy_vm.sh cover it.
+    # The idle clock and hour cap start now; its creation time isn't known here.
+    VM_NAME="$ADOPT_VM"
+    echo "$VM_NAME" > "$LAST_VM_FILE"
+    VM_RECORD_DIR="${HOTAISLE_STATE_DIR:-$HOME/.local/state/hotaisle-deployer}/vms"
+    VM_RECORD="$VM_RECORD_DIR/$VM_NAME.json"
+    if [[ "$BACKEND" == "vllm" ]]; then
+      n_ports=$(tr ',' '\n' <<<"$VLLM_MODEL" | grep -c '[^[:space:]]')
+    else
+      n_ports=1
+    fi
+    mkdir -p "$VM_RECORD_DIR"
+    jq -n --arg name "$VM_NAME" --arg backend "$BACKEND" --argjson created "$(date +%s)" \
+      --argjson port "$PORT_ARG" --argjson n "$n_ports" \
+      '{name: $name, backend: $backend, created_at: $created, ports: [range($port; $port + $n)],
+        min_reservation_minutes: 0, host: null, adopted: true}' >"$VM_RECORD"
+    echo "[*] Adopted VM '$VM_NAME': idle auto-stop record $VM_RECORD, destroy_vm.sh default"
+  fi
 fi
 
 echo "------------------------------------------------------"
@@ -442,6 +487,7 @@ if [[ "$BACKEND" == "vllm" ]]; then
   [[ "$VLLM_NO_QWEN" == true ]] && add_env VLLM_USE_QWEN3_TOOL_STACK 0
   [[ "$VLLM_DISABLE_REASONING_FLAG" == true ]] && add_env VLLM_DISABLE_REASONING 1
   [[ -n "$VLLM_IMAGE_ARG" ]] && add_env VLLM_IMAGE "$VLLM_IMAGE_ARG"
+  [[ -n "$VLLM_TP_ARG" ]] && add_env VLLM_TP "$VLLM_TP_ARG"
   [[ -n "$HF_TOKEN_ARG" ]] && add_env HF_TOKEN "$HF_TOKEN_ARG"
   [[ -n "$VLLM_EXTRA_ARGS_ARG" ]] && add_env VLLM_EXTRA_ARGS "$VLLM_EXTRA_ARGS_ARG"
 else
