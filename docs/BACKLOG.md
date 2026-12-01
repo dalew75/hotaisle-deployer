@@ -112,7 +112,7 @@ Test · **P0** · Approved (2026-11-25), blocked: no HotAisle capacity on 2026-1
 - **Open:** confirm `sudo -E` keeps the env on HotAisle's image; confirm the default login shell is bash (env file uses `printf %q`).
 
 #### HA-102 Lifecycle contract: up / status / down / cost
-Feature · **P1** · Proposed · M · depends on AG-2
+Feature · **P1** · Done (2026-12-01: `up` / `status` / `down` / `record` as `gpu.sh`, same contract as `../digitalocean/gpu.sh`; `cost` is not built, `status` carries `priceHourly`) · M · depends on AG-2
 - **Expected:** one entry point (`./hotaisle up|status|down|cost [--json]`) the ai-gateway `gpu` CLI calls; `status` reports `{ state, vm, endpoint, model, startedAt, costSoFar }`.
 - **Code:** wraps `deploy_and_run.sh` / `destroy_vm.sh`; HotAisle API for listing VMs.
 
@@ -140,7 +140,7 @@ UX · **P2** · Proposed · S
 - `:latest` is pulled every deploy, so behavior can change under us. Default to a tested tag; `--vllm-image` overrides.
 
 #### HA-108 Drop the gnome-terminal coupling
-UX · **P2** · Proposed · S
+UX · **P2** · Done (2026-12-01: `NO_LOG_TERMINAL=1` or no TTY prints the ssh command instead of opening gnome-terminal; `--logs` not built) · S
 - Print the log command (and offer `--logs` to follow in the same terminal) instead of opening a window, so it works headless and from ai-gateway.
 
 #### HA-109 Timeouts: SSH wait and model pull
@@ -156,5 +156,5 @@ Chore · **P2** · Done (24c725a, shellcheck 0.9.0) · S
 - Run shellcheck on every script and fix warnings (not run on 2026-11-25: not installed).
 
 #### HA-112 VM size choice
-Feature · **P3** · Proposed · S
+Feature · **P3** · Done (2026-12-01: `--gpus` takes the create spec from the matching `available/` entry, `--vllm-tp` is passed separately by `gpu.sh up`; the `available/` shape is assumed, live reply was null) · S
 - `--gpus 1|2|4|8` for bigger models / tensor parallel; the vLLM `--tensor-parallel-size` follows it.

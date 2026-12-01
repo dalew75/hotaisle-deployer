@@ -54,6 +54,12 @@ VLLM_TRUST_REMOTE_CODE="${VLLM_TRUST_REMOTE_CODE:-1}"
 VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-131072}"
 VLLM_USE_QWEN3_TOOL_STACK="${VLLM_USE_QWEN3_TOOL_STACK:-1}"
 VLLM_DISABLE_REASONING="${VLLM_DISABLE_REASONING:-0}"
+VLLM_TP="${VLLM_TP:-1}"   # --tensor-parallel-size: GPUs per model (2 on a 2x MI300X VM)
+
+if [[ ! "$VLLM_TP" =~ ^[1-8]$ ]]; then
+  echo "[!] VLLM_TP must be 1-8, got: $VLLM_TP"
+  exit 1
+fi
 
 if [[ ! "$VLLM_MAX_MODEL_LEN" =~ ^[0-9]+$ ]] || [[ "$VLLM_MAX_MODEL_LEN" -lt 1 ]]; then
   echo "[!] VLLM_MAX_MODEL_LEN must be a positive integer, got: $VLLM_MAX_MODEL_LEN"
@@ -191,7 +197,7 @@ for i in "${!VLLM_MODELS[@]}"; do
     "$VLLM_IMAGE" \
     "$model" \
     --port 8000 \
-    --tensor-parallel-size 1 \
+    --tensor-parallel-size "$VLLM_TP" \
     --max-model-len "$VLLM_MAX_MODEL_LEN" \
     "${VLLM_TRUST_FLAGS[@]}" \
     "${VLLM_QWEN_FLAGS[@]}" \

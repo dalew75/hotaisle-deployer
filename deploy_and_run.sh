@@ -10,12 +10,16 @@ set -euo pipefail
 #  4. Cleans host keys for that IP
 #  5. Uploads startup script (Ollama or vLLM) to the VM
 #  6. Runs it remotely via sudo (with a progress spinner)
-#  7. Opens a new terminal window for logs (docker logs -f ollama or vllm)
+#  7. Opens a new terminal window for logs (docker logs -f ollama or vllm), only on a TTY and unless NO_LOG_TERMINAL=1 (HA-108)
 #  8. Prints timing stats at the end
 #
 #  Usage: ./deploy_and_run.sh --backend <ollama|vllm> [options] [GPU_IP]
 #  --backend (required): ollama or vllm. No default.
 #  --model: comma-separated. Ollama: multiple models on one port. vLLM: one container per model, ports PORT, PORT+1, ...
+#  --gpus <1|2|4|8>: GPUs on the VM to create (default 1). The create spec is copied from the entry of
+#             virtual_machines/available/ with that GPU count; none free -> exit 4, nothing created (HA-112).
+#  --vllm-tp <n>: vLLM tensor-parallel size (GPUs per model; 2 on a 2x MI300X VM).
+#  --adopt <vm-name> (with GPU_IP): record a VM rented elsewhere for idle_stop.sh / destroy_vm.sh.
 #  --port: starting port (default 8000). Ollama uses single port; vLLM uses PORT, PORT+1, ...
 #  vLLM-only: --vllm-max-model-len <n>  (default 131072 on server), --vllm-trust-remote-code, --no-vllm-trust-remote-code,
 #             --vllm-no-qwen-tool-stack, --vllm-disable-reasoning, [--vllm-image <docker-ref>], [--hf-token], [--vllm-extra-args]
@@ -33,6 +37,10 @@ set -euo pipefail
 #  --public: skip Tailscale and publish on all interfaces (no auth: anyone with the IP can use it).
 #  Secrets (TS_AUTHKEY, HF token) go to the VM in a mode-600 env file that is deleted after it is read,
 #  never on the SSH command line.
+#
+#  Env: HOTAISLE_API (default https://admin.hotaisle.app/api; tests point it at a fake server), HOTAISLE_STATE_DIR,
+#  NO_LOG_TERMINAL=1 (never open gnome-terminal; also skipped without a TTY). Exit codes: 4 = no VM with that GPU
+#  count is free (nothing created), 1 = other errors.
 #
 #  Timeouts (env): SSH_TIMEOUT (default 600 s) for the VM to accept SSH; STARTUP_TIMEOUT (default 3600 s)
 #  for the remote setup incl. image and model pulls; READY_TIMEOUT (default 2700 s) for every model API to
@@ -78,6 +86,9 @@ VLLM_TRUST_CLI="" # empty = server defaults; 0/1 = explicit
 VLLM_NO_QWEN=false
 VLLM_DISABLE_REASONING_FLAG=false
 VLLM_IMAGE_ARG=""
+VLLM_TP_ARG=""
+GPUS_ARG=""
+ADOPT_VM=""
 PUBLIC=false
 while [[ $# -gt 0 ]] && [[ "$1" == -* ]]; do
   case "$1" in
@@ -125,6 +136,18 @@ while [[ $# -gt 0 ]] && [[ "$1" == -* ]]; do
       VLLM_IMAGE_ARG="$2"
       shift 2
       ;;
+    --vllm-tp)
+      VLLM_TP_ARG="$2"
+      shift 2
+      ;;
+    --gpus)
+      GPUS_ARG="$2"
+      shift 2
+      ;;
+    --adopt)
+      ADOPT_VM="$2"
+      shift 2
+      ;;
     --public)
       PUBLIC=true
       shift
@@ -163,6 +186,31 @@ fi
 if [[ -n "$VLLM_MAX_LEN_CLI" ]]; then
   if [[ ! "$VLLM_MAX_LEN_CLI" =~ ^[0-9]+$ ]] || [[ "$VLLM_MAX_LEN_CLI" -lt 1 ]]; then
     echo "[!] ERROR: --vllm-max-model-len must be a positive integer."
+    exit 1
+  fi
+fi
+
+# Validate --vllm-tp (GPUs per model) and --adopt (needs the IP of a VM rented elsewhere)
+if [[ -n "$VLLM_TP_ARG" && ! "$VLLM_TP_ARG" =~ ^[1-8]$ ]]; then
+  echo "[!] ERROR: --vllm-tp must be 1-8 (the VM's GPU count)."
+  exit 1
+fi
+if [[ -n "$GPUS_ARG" && ! "$GPUS_ARG" =~ ^(1|2|4|8)$ ]]; then
+  echo "[!] ERROR: --gpus must be 1, 2, 4 or 8."
+  exit 1
+fi
+# Hourly price per GPU: prices.json (dated, edit when HotAisle changes it); used when the available/ entry has none
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+price_for() { # <gpu count> -> price per hour or null
+  jq -c --argjson n "$1" '(.mi300x_per_gpu_hour // null) | if . == null then null else . * $n end' "$HERE/prices.json" 2>/dev/null || echo null
+}
+if [[ -n "$ADOPT_VM" ]]; then
+  if [[ -z "$GPU_IP" ]]; then
+    echo "[!] ERROR: --adopt <vm-name> needs the VM's IP as the last argument."
+    exit 1
+  fi
+  if [[ ! "$ADOPT_VM" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "[!] ERROR: --adopt: not a VM name: $ADOPT_VM"
     exit 1
   fi
 fi
@@ -266,36 +314,12 @@ if [[ -z "$GPU_IP" ]]; then
 
   HOTAISLE_USER_DATA_URL="${HOTAISLE_USER_DATA_URL:-}"
 
-  # Build payload from known working VM specs
-  PAYLOAD=$(cat <<JSON
-{
-  "cpu_cores": 13,
-  "cpus": {
-    "count": 1,
-    "manufacturer": "Intel",
-    "model": "Xeon Platinum 8470",
-    "cores": 13,
-    "frequency": 2000000000
-  },
-  "disk_capacity": 13194139533312,
-  "gpus": [
-    {
-      "count": 1,
-      "manufacturer": "AMD",
-      "model": "MI300X"
-    }
-  ],
-  "ram_capacity": 240518168576,
-  "user_data_url": "${HOTAISLE_USER_DATA_URL}"
-}
-JSON
-)
-
   if ! command -v jq >/dev/null 2>&1; then
     echo "[!] jq is required to parse HotAisle responses."
     exit 1
   fi
-  API="https://admin.hotaisle.app/api/teams/${HOTAISLE_TEAM_NAME}"
+  API="${HOTAISLE_API:-https://admin.hotaisle.app/api}/teams/${HOTAISLE_TEAM_NAME}"
+  GPUS="${GPUS_ARG:-1}"
 
   # Capacity check first: HotAisle returns null / [] when no VM can be created right now.
   AVAILABLE="$(curl -sS "${API}/virtual_machines/available/" \
@@ -307,8 +331,28 @@ JSON
   if [[ "$(jq -r 'if type == "array" then length else (if . == null then 0 else 1 end) end' <<<"$AVAILABLE")" == "0" ]]; then
     echo "[!] HotAisle has no VMs available to create right now (capacity). Nothing was created or billed."
     echo "    Try again later, or check https://console.hotaisle.app."
-    exit 2
+    exit 4
   fi
+
+  # The create spec is the available/ entry whose GPU count == --gpus (HA-112). Assumed entry shape (the live reply
+  # was null when this was written, so unverified): an object with cpu_cores, cpus, disk_capacity, gpus [{count,...}],
+  # ram_capacity and optionally MinimumReservationMinutes and a price field, like the VM objects of the list call.
+  # Fallback if HotAisle's real shape differs: the single-GPU spec this script used before (13 Xeon Platinum 8470
+  # cores, 240518168576 B RAM, 13194139533312 B disk, one MI300X; see git history of this file).
+  HOTAISLE_USER_DATA_URL="${HOTAISLE_USER_DATA_URL:-}"
+  SPEC="$(jq -c --argjson n "$GPUS" '
+    (if type == "array" then . else [.] end)
+    | map(select(type == "object" and ([.gpus[]?.count] | add) == $n)) | .[0] // empty' <<<"$AVAILABLE")"
+  if [[ -z "$SPEC" ]]; then
+    echo "[!] HotAisle has no ${GPUS}x MI300X VM available right now. Nothing was created or billed."
+    echo "    Available GPU counts: $(jq -r '[(if type == "array" then . else [.] end)[] | select(type == "object") | ([.gpus[]?.count] | add)] | map(tostring) | join(", ")' <<<"$AVAILABLE")"
+    exit 4
+  fi
+  PAYLOAD="$(jq -c --arg u "$HOTAISLE_USER_DATA_URL" \
+    '{cpu_cores, cpus, disk_capacity, gpus, ram_capacity, user_data_url: $u}' <<<"$SPEC")"
+  PRICE_HOURLY="$(jq -c '(.price_hourly // .hourly_price // .price_per_hour // null)' <<<"$SPEC")"
+  [[ "$PRICE_HOURLY" == null ]] && PRICE_HOURLY="$(price_for "$GPUS")"
+  VM_SIZE="mi300x-${GPUS}x"
 
   prov_start_ts=$(date +%s)
   echo "[*] POSTing payload to HotAisle..."
@@ -353,10 +397,11 @@ JSON
   fi
   mkdir -p "$VM_RECORD_DIR"
   jq -n --arg name "$VM_NAME" --arg backend "$BACKEND" --argjson created "$prov_end_ts" \
-    --argjson port "$PORT_ARG" --argjson n "$n_ports" \
+    --argjson port "$PORT_ARG" --argjson n "$n_ports" --arg size "$VM_SIZE" --arg model "${VLLM_MODEL:-$OLLAMA_MODEL}" \
+    --argjson price "$PRICE_HOURLY" \
     --argjson minres "$(jq '[.[]?.MinimumReservationMinutes // 0] | max // 0' <<<"$AVAILABLE" 2>/dev/null || echo 0)" \
     '{name: $name, backend: $backend, created_at: $created, ports: [range($port; $port + $n)],
-      min_reservation_minutes: $minres, host: null}' >"$VM_RECORD"
+      min_reservation_minutes: $minres, host: null, size: $size, model: $model, price_hourly: $price}' >"$VM_RECORD"
   echo "[*] Idle auto-stop record: $VM_RECORD (run ./idle_stop.sh --status)"
 
   GPU_IP="$(echo "$RESPONSE" | jq -r '.ssh_access.ip_address // .ip_address')"
@@ -369,6 +414,30 @@ JSON
   echo "[+] Provisioned GPU VM IP: $GPU_IP (provision step: ${provision_secs}s)"
 else
   echo "[*] Using provided GPU IP (skipping provisioning): $GPU_IP"
+  if [[ -n "$ADOPT_VM" ]]; then
+    # A VM rented elsewhere (e.g. the HotAisle admin): record it so idle_stop.sh and destroy_vm.sh cover it.
+    # The idle clock and hour cap start now; its creation time isn't known here.
+    VM_NAME="$ADOPT_VM"
+    echo "$VM_NAME" > "$LAST_VM_FILE"
+    VM_RECORD_DIR="${HOTAISLE_STATE_DIR:-$HOME/.local/state/hotaisle-deployer}/vms"
+    VM_RECORD="$VM_RECORD_DIR/$VM_NAME.json"
+    if [[ "$BACKEND" == "vllm" ]]; then
+      n_ports=$(tr ',' '\n' <<<"$VLLM_MODEL" | grep -c '[^[:space:]]')
+    else
+      n_ports=1
+    fi
+    mkdir -p "$VM_RECORD_DIR"
+    # GPU count: --gpus, else --vllm-tp, else unknown (size and price null)
+    ADOPT_GPUS="${GPUS_ARG:-$VLLM_TP_ARG}"
+    case "$ADOPT_GPUS" in 1|2|4|8) ADOPT_SIZE="mi300x-${ADOPT_GPUS}x"; ADOPT_PRICE="$(price_for "$ADOPT_GPUS")" ;; *) ADOPT_SIZE=""; ADOPT_PRICE=null ;; esac
+    jq -n --arg name "$VM_NAME" --arg backend "$BACKEND" --argjson created "$(date +%s)" \
+      --argjson port "$PORT_ARG" --argjson n "$n_ports" --arg size "$ADOPT_SIZE" --arg model "${VLLM_MODEL:-$OLLAMA_MODEL}" \
+      --argjson price "${ADOPT_PRICE:-null}" \
+      '{name: $name, backend: $backend, created_at: $created, ports: [range($port; $port + $n)],
+        min_reservation_minutes: 0, host: null, adopted: true, size: (if $size == "" then null else $size end),
+        model: $model, price_hourly: $price}' >"$VM_RECORD"
+    echo "[*] Adopted VM '$VM_NAME': idle auto-stop record $VM_RECORD, destroy_vm.sh default"
+  fi
 fi
 
 echo "------------------------------------------------------"
@@ -442,6 +511,7 @@ if [[ "$BACKEND" == "vllm" ]]; then
   [[ "$VLLM_NO_QWEN" == true ]] && add_env VLLM_USE_QWEN3_TOOL_STACK 0
   [[ "$VLLM_DISABLE_REASONING_FLAG" == true ]] && add_env VLLM_DISABLE_REASONING 1
   [[ -n "$VLLM_IMAGE_ARG" ]] && add_env VLLM_IMAGE "$VLLM_IMAGE_ARG"
+  [[ -n "$VLLM_TP_ARG" ]] && add_env VLLM_TP "$VLLM_TP_ARG"
   [[ -n "$HF_TOKEN_ARG" ]] && add_env HF_TOKEN "$HF_TOKEN_ARG"
   [[ -n "$VLLM_EXTRA_ARGS_ARG" ]] && add_env VLLM_EXTRA_ARGS "$VLLM_EXTRA_ARGS_ARG"
 else
@@ -529,7 +599,15 @@ if [[ "$BACKEND" == "vllm" ]]; then
     FIRST_VLLM_CONTAINER="vllm"
   fi
 fi
-if command -v gnome-terminal >/dev/null 2>&1; then
+if [[ "${NO_LOG_TERMINAL:-0}" == 1 || ! -t 1 ]]; then
+  # Headless (HA-108): never open a window; print the command instead
+  echo "[*] Not opening a log terminal (NO_LOG_TERMINAL=1 or no TTY). To follow the logs:"
+  if [[ "$BACKEND" == "vllm" ]]; then
+    echo "      ssh ${REMOTE_USER}@${GPU_IP} 'docker logs -f ${FIRST_VLLM_CONTAINER}'"
+  else
+    echo "      ssh ${REMOTE_USER}@${GPU_IP} 'docker logs -f ollama'"
+  fi
+elif command -v gnome-terminal >/dev/null 2>&1; then
   if [[ "$BACKEND" == "vllm" ]]; then
     echo "[*] Opening new terminal for 'docker logs -f ${FIRST_VLLM_CONTAINER}'..."
     gnome-terminal -- bash -lc \
